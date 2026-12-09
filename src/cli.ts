@@ -2,8 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { parse } from "dotenv";
-import { check, formatIssues } from "./check";
+import { check, formatIssues, type Duplicate } from "./check";
 import { parseConfig } from "./config";
+import { scanDotenv } from "./dotenv-scan";
 
 type EnvFlag = "--env" | "--example";
 type FileFlag = EnvFlag | "--config";
@@ -12,7 +13,13 @@ const help = `Usage: env-guard check --env <file> --example <file> [--config <fi
        env-guard --help
        env-guard --version`;
 
-class CliError extends Error {}
+class CliError extends Error {
+  readonly messages: string[];
+  constructor(...messages: string[]) {
+    super(messages[0]);
+    this.messages = messages;
+  }
+}
 
 function parseArgs(args: string[]) {
   if (args[0] !== "check") throw new CliError("usage reason=unknown_flag");
@@ -69,8 +76,7 @@ function readInput(flag: FileFlag, path: string): string {
   }
 }
 
-function readEnv(flag: EnvFlag, path: string): Map<string, string> {
-  const source = readInput(flag, path);
+function readEnv(flag: EnvFlag, source: string): Map<string, string> {
   try {
     const prototypeKey = "__proto__";
     if (!source.includes(prototypeKey)) return new Map(Object.entries(parse(source)));
@@ -91,6 +97,28 @@ function readEnv(flag: EnvFlag, path: string): Map<string, string> {
   }
 }
 
+// Syntax problems of both files are collected and reported together, --env first.
+function lintDotenv(files: readonly [EnvFlag, string][]): Duplicate[] {
+  const syntaxErrors: string[] = [];
+  const duplicates: Duplicate[] = [];
+  for (const [flag, source] of files) {
+    const { entries, issues } = scanDotenv(source);
+    for (const { line, reason } of issues) {
+      syntaxErrors.push(`syntax_invalid flag=${flag} line=${line} reason=${reason}`);
+    }
+    const seen = new Map<string, { line: number; count: number }>();
+    for (const { name, line } of entries) {
+      const previous = seen.get(name);
+      seen.set(name, { line, count: (previous?.count ?? 0) + 1 });
+    }
+    for (const [name, { line, count }] of seen) {
+      if (count > 1) duplicates.push({ name, flag, line, count });
+    }
+  }
+  if (syntaxErrors.length !== 0) throw new CliError(...syntaxErrors);
+  return duplicates;
+}
+
 function main(args: string[]): number {
   if (args.length === 1 && args[0] === "--help") {
     console.log(help);
@@ -103,8 +131,11 @@ function main(args: string[]): number {
   }
 
   const argsForCheck = parseArgs(args);
-  const env = readEnv("--env", argsForCheck.env);
-  const exampleNames = new Set(readEnv("--example", argsForCheck.example).keys());
+  const envSource = readInput("--env", argsForCheck.env);
+  const exampleSource = readInput("--example", argsForCheck.example);
+  const duplicates = lintDotenv([["--env", envSource], ["--example", exampleSource]]);
+  const env = readEnv("--env", envSource);
+  const exampleNames = new Set(readEnv("--example", exampleSource).keys());
   const rules = argsForCheck.config === undefined
     ? undefined
     : parseConfig(readInput("--config", argsForCheck.config), exampleNames);
@@ -112,7 +143,7 @@ function main(args: string[]): number {
     throw new CliError(`config_invalid flag=--config reason=${rules}`);
   }
 
-  const { errors, warnings } = check(env, exampleNames, rules, argsForCheck.strict);
+  const { errors, warnings } = check(env, exampleNames, rules, argsForCheck.strict, duplicates);
   const details = [...formatIssues("ERROR", errors), ...formatIssues("WARN", warnings)];
   if (details.length !== 0) console.error(details.join("\n"));
   console.log(`env-guard: errors=${errors.length} warnings=${warnings.length}`);
@@ -122,6 +153,7 @@ function main(args: string[]): number {
 try {
   process.exitCode = main(process.argv.slice(2));
 } catch (error) {
-  console.error(error instanceof CliError ? `ERROR ${error.message}` : "ERROR internal_error");
+  const messages = error instanceof CliError ? error.messages : ["internal_error"];
+  console.error(messages.map((message) => `ERROR ${message}`).join("\n"));
   process.exitCode = 2;
 }

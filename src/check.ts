@@ -1,9 +1,17 @@
 import { defaultRule, type Rule } from "./config";
 
+export type Duplicate = {
+  name: string;
+  flag: "--env" | "--example";
+  line: number;
+  count: number;
+};
+
 type Issue = {
   name: string;
-  detail: "missing" | "invalid" | "extra";
+  detail: "missing" | "invalid" | "extra" | "duplicate";
   reason?: Rule["reason"];
+  duplicate?: Duplicate;
 };
 
 export function check(
@@ -11,6 +19,7 @@ export function check(
   exampleNames: ReadonlySet<string>,
   rules: ReadonlyMap<string, Rule> | undefined,
   strict: boolean,
+  duplicates: readonly Duplicate[] = [],
 ): { errors: Issue[]; warnings: Issue[] } {
   const errors: Issue[] = [];
   const warnings: Issue[] = [];
@@ -34,6 +43,11 @@ export function check(
     if (!exampleNames.has(name)) extras.push({ name, detail: "extra" });
   }
 
+  // Duplicates are always warnings: --strict only raises extra variables.
+  for (const duplicate of duplicates) {
+    warnings.push({ name: duplicate.name, detail: "duplicate", duplicate });
+  }
+
   return { errors, warnings };
 }
 
@@ -44,9 +58,11 @@ function compareNames(a: Issue, b: Issue): number {
 }
 
 export function formatIssues(level: "ERROR" | "WARN", issues: Issue[]): string[] {
-  return issues.sort(compareNames).map(({ name, detail, reason }) => {
+  return issues.sort(compareNames).map(({ name, detail, reason, duplicate }) => {
     const safeName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : "<invalid-name>";
-    const suffix = reason === undefined ? "" : ` reason=${reason}`;
+    const suffix = duplicate !== undefined
+      ? ` flag=${duplicate.flag} line=${duplicate.line} count=${duplicate.count}`
+      : reason === undefined ? "" : ` reason=${reason}`;
     return `${level} ${detail} ${safeName}${suffix}`;
   });
 }
