@@ -278,7 +278,7 @@ test("invocation errors omit unknown arguments and all input paths", () => {
     [["check", "--env", "FAKE_PATH"], "missing_flag flag=--example"],
     [["check", "--env", "--example", "FAKE_PATH"], "missing_value flag=--env"],
     [["check", ...paths, "--config"], "missing_value flag=--config"],
-    [["check", ...paths, "--format", SENTINEL], "unknown_flag"],
+    [["check", ...paths, "--format", SENTINEL], "invalid_format flag=--format"],
     [["check", ...paths, "--strict", "--strict"], "unknown_flag"],
     [["check", ...paths, "--env", "FAKE_PATH"], "unknown_flag"],
   ]) expect(run(args), 2, "", [`ERROR usage reason=${reason}`]);
@@ -612,4 +612,299 @@ test("scanner time stays linear on adversarial inputs", () => {
     assert.deepEqual(issues, expected);
     assert.ok(elapsedMs < 1000, `scan took ${elapsedMs.toFixed(0)} ms for ${JSON.stringify(source.slice(0, 20))}`);
   }
+});
+
+// ---- --format json (schema v1) ----
+
+const ISSUE_KEYS = ["level", "code", "name", "flag", "line", "reason", "count"];
+const REPORT_KEYS = ["schemaVersion", "status", "exitCode", "summary", "issues"];
+const issueOf = (level, code, fields = {}) => ({
+  level, code, name: null, flag: null, line: null, reason: null, count: null, ...fields,
+});
+
+// Runs a command in json mode and checks the envelope: one line on stdout, empty stderr.
+function runJson(args, options) {
+  const result = run([...args, "--format", "json"], options);
+  assert.equal(result.stderr, "", "json mode never writes to stderr");
+  assert.match(result.stdout, /^[^\n]+\n$/, "exactly one line on stdout");
+  assert.doesNotMatch(result.stdout, /FAKE_|fake_|80abc|ZodError|Expected|node:|\/Users|\/home|\x1b/);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(Object.keys(report), REPORT_KEYS);
+  assert.equal(report.schemaVersion, 1);
+  assert.equal(report.exitCode, result.status);
+  assert.equal(report.status, ["ok", "failed", "error"][result.status]);
+  assert.deepEqual(Object.keys(report.summary), ["errors", "warnings"]);
+  for (const entry of report.issues) assert.deepEqual(Object.keys(entry), ISSUE_KEYS);
+  assert.deepEqual(report.summary, {
+    errors: report.issues.filter(({ level }) => level === "error").length,
+    warnings: report.issues.filter(({ level }) => level === "warning").length,
+  });
+  return report;
+}
+
+test("--format text and the default give identical bytes", (t) => {
+  const cwd = sandbox(t, { env: "A=1\nA=2\nX=1\n", example: "A=\nB=\n" });
+  const scenarios = [
+    ["check", ...paths],
+    ["check", ...paths, "--strict"],
+    ["check", "--env", "FAKE_NONEXISTENT", "--example", "env.example"],
+    ["check", ...paths, "--config", "FAKE_NONEXISTENT"],
+    ["check", "--env"],
+    ["--help"],
+    ["--version"],
+  ];
+  for (const args of scenarios) {
+    const plain = run(args, { cwd });
+    for (const flagged of [[...args, "--format", "text"], ["--format", "text", ...args]]) {
+      const text = run(flagged, { cwd });
+      assert.deepEqual(
+        [text.status, text.stdout, text.stderr], [plain.status, plain.stdout, plain.stderr],
+        JSON.stringify(args),
+      );
+    }
+  }
+});
+
+test("json reports ok, failed and error with the same exit codes as text", () => {
+  const base = ["check", "--example", "fixtures/.env.example", "--config", "env-guard.config.json"];
+  assert.deepEqual(runJson([...base, "--env", "fixtures/.env.valid.fake"]), {
+    schemaVersion: 1, status: "ok", exitCode: 0, summary: { errors: 0, warnings: 0 }, issues: [],
+  });
+
+  assert.deepEqual(runJson([...base, "--env", "fixtures/.env.invalid.fake"]), {
+    schemaVersion: 1,
+    status: "failed",
+    exitCode: 1,
+    summary: { errors: 2, warnings: 1 },
+    issues: [
+      issueOf("error", "missing", { name: "DB_PASSWORD" }),
+      issueOf("error", "invalid", { name: "PORT", reason: "not_a_number" }),
+      issueOf("warning", "extra", { name: "LEGACY_FLAG" }),
+    ],
+  });
+
+  assert.deepEqual(runJson([...base, "--env", "fixtures/.env.invalid.fake", "--strict"]).issues, [
+    issueOf("error", "missing", { name: "DB_PASSWORD" }),
+    issueOf("error", "extra", { name: "LEGACY_FLAG" }),
+    issueOf("error", "invalid", { name: "PORT", reason: "not_a_number" }),
+  ]);
+
+  assert.equal(
+    run([...base, "--env", "FAKE_NONEXISTENT", "--format", "json"]).stdout,
+    '{"schemaVersion":1,"status":"error","exitCode":2,"summary":{"errors":1,"warnings":0},' +
+    '"issues":[{"level":"error","code":"file_unreadable","name":null,"flag":"--env","line":null,' +
+    '"reason":"not_found","count":null}]}\n',
+  );
+});
+
+test("json warnings keep exit 0 and carry line and count for duplicates", () => {
+  const base = ["check", "--example", "fixtures/.env.example", "--config", "env-guard.config.json"];
+  for (const extra of [[], ["--strict"]]) {
+    assert.deepEqual(runJson([...base, "--env", "fixtures/.env.dup.fake", ...extra]), {
+      schemaVersion: 1,
+      status: "ok",
+      exitCode: 0,
+      summary: { errors: 0, warnings: 1 },
+      issues: [issueOf("warning", "duplicate", { name: "PORT", flag: "--env", line: 4, count: 2 })],
+    });
+  }
+});
+
+test("json reports syntax, file, config and usage errors as status error", (t) => {
+  const cwd = sandbox(t, {
+    env: `A=1\nBROKEN ${SENTINEL}\nB="${SENTINEL}\n`,
+    example: `A=\nB=\n${SENTINEL}\n`,
+  });
+  const report = runJson(["check", ...withConfig], { cwd });
+  assert.equal(report.status, "error");
+  assert.deepEqual(report.issues, [
+    issueOf("error", "syntax_invalid", { flag: "--env", line: 2, reason: "missing_assignment" }),
+    issueOf("error", "syntax_invalid", { flag: "--env", line: 3, reason: "unclosed_quote" }),
+    issueOf("error", "syntax_invalid", { flag: "--example", line: 3, reason: "missing_assignment" }),
+  ]);
+  assert.deepEqual(report.summary, { errors: 3, warnings: 0 });
+
+  writeFileSync(join(cwd, "env.input"), "A=1\n");
+  writeFileSync(join(cwd, "env.example"), "A=\n");
+  writeFileSync(join(cwd, "rules.json"), `{"version":2,"${SENTINEL}":`);
+  assert.deepEqual(runJson(["check", ...withConfig], { cwd }).issues, [
+    issueOf("error", "config_invalid", { flag: "--config", reason: "invalid_json" }),
+  ]);
+
+  mkdirSync(join(cwd, "FAKE_DIRECTORY"));
+  const args = [...withConfig];
+  args[args.indexOf("--example") + 1] = "FAKE_DIRECTORY";
+  assert.deepEqual(runJson(["check", ...args], { cwd }).issues, [
+    issueOf("error", "file_unreadable", { flag: "--example", reason: "not_a_file" }),
+  ]);
+
+  for (const [args, fields] of [
+    [[], { reason: "unknown_flag" }],
+    [["check"], { reason: "missing_flag", flag: "--env" }],
+    [["check", "--env", "FAKE_PATH"], { reason: "missing_flag", flag: "--example" }],
+    [["check", "--env", "--example", "FAKE_PATH"], { reason: "missing_value", flag: "--env" }],
+    [["check", ...paths, "--bogus", SENTINEL], { reason: "unknown_flag" }],
+    [["check", ...paths, "--strict", "--strict"], { reason: "unknown_flag" }],
+  ]) {
+    assert.deepEqual(runJson(args, { cwd }).issues, [issueOf("error", "usage", fields)], JSON.stringify(args));
+  }
+});
+
+test("json keeps __proto__ and sanitizes names; internal and parser failures stay json", (t) => {
+  const cwd = sandbox(t, {
+    env: `FAKE-NAME=1\nFAKE-NAME=2\nexport __proto__=${SENTINEL}\nZ_EXTRA=1\n`,
+    example: "KNOWN=\n__proto__=\n",
+  });
+  const report = runJson(["check", ...paths], { cwd });
+  assert.deepEqual(report.issues, [
+    issueOf("error", "missing", { name: "KNOWN" }),
+    issueOf("warning", "extra", { name: "<invalid-name>" }),
+    issueOf("warning", "duplicate", { name: "<invalid-name>", flag: "--env", line: 2, count: 2 }),
+    issueOf("warning", "extra", { name: "Z_EXTRA" }),
+  ]);
+
+  const preload = join(cwd, "preload.cjs");
+  writeFileSync(preload, `
+    const dotenv = require(${JSON.stringify(require.resolve("dotenv"))});
+    const parse = dotenv.parse;
+    dotenv.parse = (source) => {
+      if (source.includes("FAKE_FAIL_PARSE")) throw new Error("FAKE_PARSE_ERROR");
+      return parse(source);
+    };
+    const get = Map.prototype.get;
+    Map.prototype.get = function (key) {
+      if (key === "TRIGGER") throw new Error("FAKE_INTERNAL_SECRET at /Users/x");
+      return get.call(this, key);
+    };
+  `);
+  const spawn = (extra) => spawnSync(process.execPath, ["--require", preload, bin, "check", ...paths, ...extra], {
+    cwd, env: inheritedEnv, encoding: "utf8", timeout: 5000,
+  });
+  writeFileSync(join(cwd, "env.input"), "KNOWN=FAKE_FAIL_PARSE\n");
+  writeFileSync(join(cwd, "env.example"), "KNOWN=\n");
+  let failed = spawn(["--format", "json"]);
+  assert.equal(failed.status, 2);
+  assert.equal(failed.stderr, "");
+  assert.deepEqual(JSON.parse(failed.stdout).issues, [
+    issueOf("error", "env_parse_failed", { flag: "--env" }),
+  ]);
+
+  writeFileSync(join(cwd, "env.input"), "TRIGGER=1\n");
+  writeFileSync(join(cwd, "env.example"), "TRIGGER=\n");
+  failed = spawn(["--format", "json"]);
+  assert.equal(failed.status, 2);
+  assert.equal(failed.stderr, "");
+  assert.doesNotMatch(failed.stdout, /FAKE_|\/Users| at /);
+  assert.deepEqual(JSON.parse(failed.stdout).issues, [issueOf("error", "internal_error")]);
+  failed = spawn([]);
+  expect(failed, 2, "", ["ERROR internal_error"]);
+});
+
+test("json lists every issue without a cap and in the order of the text lines", (t) => {
+  const cwd = sandbox(t, {
+    env: Array.from({ length: 120 }, (_, i) => `BAD${i}`).join("\n"),
+    example: "A=\n",
+  });
+  const report = runJson(["check", ...paths], { cwd });
+  assert.equal(report.issues.length, 120);
+  assert.deepEqual(report.summary, { errors: 120, warnings: 0 });
+  assert.equal(report.issues[119].line, 120);
+
+  writeFileSync(join(cwd, "env.input"), `Z=1\nA_EXTRA=1\nA_EXTRA=2\n`);
+  writeFileSync(join(cwd, "env.example"), "M=\nB=\n");
+  const json = runJson(["check", ...paths], { cwd });
+  const text = run(["check", ...paths], { cwd });
+  const asText = ({ level, code, name, flag, line, count }) =>
+    [level === "error" ? "ERROR" : "WARN", code, name,
+      ...(flag === null ? [] : [`flag=${flag}`, `line=${line}`, `count=${count}`])].join(" ");
+  assert.equal(text.stderr, json.issues.map(asText).join("\n") + "\n");
+});
+
+test("an invalid --format is a text usage error, a valid one is chosen first", (t) => {
+  const cwd = sandbox(t, { env: "A=1\n", example: "A=\n" });
+  const invalid = "ERROR usage reason=invalid_format flag=--format";
+  for (const args of [
+    ["check", ...paths, "--format", "xml"],
+    ["check", ...paths, "--format", "JSON"],
+    ["check", ...paths, "--format", ""],
+    ["check", ...paths, "--format"],
+    ["check", ...paths, "--format", "--strict"],
+    ["check", ...paths, "--format", "json", "--format", "json"],
+    ["check", ...paths, "--format", "json", "--format", "text"],
+    ["check", ...paths, "--format", "x", "--format", SENTINEL],
+    ["--format", "xml"],
+    ["--help", "--format", "xml"],
+  ]) {
+    expect(run(args, { cwd }), 2, "", [invalid]);
+  }
+  expect(run(["check", ...paths, "--format=json"], { cwd }), 2, "", ["ERROR usage reason=unknown_flag"]);
+
+  for (const args of [["--help", "--format", "json"], ["--format", "json", "--version"]]) {
+    const result = run(args, { cwd });
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, "");
+    assert.equal(result.stdout, run([args.includes("--help") ? "--help" : "--version"], { cwd }).stdout);
+  }
+  assert.deepEqual(runJson([], { cwd }).issues, [issueOf("error", "usage", { reason: "unknown_flag" })]);
+  assert.equal(runJson(["check", ...paths], { cwd }).status, "ok");
+  assert.equal(JSON.parse(run(["--format", "json", "check", ...paths], { cwd }).stdout).status, "ok");
+});
+
+test("json never exposes values, raw lines, paths or the sentinel", (t) => {
+  const cwd = sandbox(t, {
+    env: `FAKE-${SENTINEL}=1\nFAKE-${SENTINEL}=2\n${SENTINEL} oops\nQ="${SENTINEL}\nPORT=${SENTINEL}\n`,
+    example: `FAKE-${SENTINEL}=\nPORT=\n`,
+    config: { version: 1, vars: { PORT: { type: "number" } } },
+  });
+  for (const mutate of [
+    () => {},
+    () => writeFileSync(join(cwd, "env.input"), `FAKE-${SENTINEL}=1\nFAKE-${SENTINEL}=2\nPORT=${SENTINEL}\n`),
+    () => writeFileSync(join(cwd, "env.input"), `FAKE-${SENTINEL}=1\nPORT=1\nX-${SENTINEL}=1\n`),
+  ]) {
+    mutate();
+    const result = run(["check", ...withConfig, "--format", "json"], { cwd });
+    assert.equal(result.stderr, "");
+    assert.ok(!result.stdout.includes(SENTINEL), "sentinel leaked");
+    assert.doesNotMatch(result.stdout, /FAKE_DIR_SECRET|env\.input|\/tmp|\/var|\/Users/);
+    JSON.parse(result.stdout);
+  }
+});
+
+test("150000 syntax errors are reported in full in text and json, quickly", (t) => {
+  const total = 150000;
+  const cwd = sandbox(t, { env: "BAD\n".repeat(total), example: "A=\n" });
+  // The output is tens of MB: use a big buffer and never print it on failure.
+  const big = (args) => {
+    const result = spawnSync(process.execPath, [bin, ...args], {
+      cwd, env: inheritedEnv, encoding: "utf8", timeout: 20000, maxBuffer: 256 * 1024 * 1024,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return result;
+  };
+
+  let started = Date.now();
+  const json = big(["check", ...paths, "--format", "json"]);
+  assert.ok(Date.now() - started < 2000, "json run took 2 s or more");
+  assert.equal(json.status, 2);
+  assert.equal(json.stderr, "");
+  const report = JSON.parse(json.stdout);
+  assert.equal(report.status, "error");
+  assert.equal(report.exitCode, 2);
+  assert.deepEqual(report.summary, { errors: total, warnings: 0 });
+  assert.equal(report.issues.length, total);
+  assert.ok(report.issues.every(({ code, reason }) => code === "syntax_invalid" && reason === "missing_assignment"));
+  assert.equal(report.issues[0].line, 1);
+  assert.equal(report.issues[total - 1].line, total);
+
+  started = Date.now();
+  const text = big(["check", ...paths]);
+  assert.ok(Date.now() - started < 2000, "text run took 2 s or more");
+  assert.equal(text.status, 2);
+  assert.equal(text.stdout, "");
+  const lines = text.stderr.split("\n");
+  assert.equal(lines.pop(), "", "stderr ends with a newline");
+  assert.equal(lines.length, total);
+  assert.ok(lines.every((line) => line.startsWith("ERROR syntax_invalid flag=--env line=")));
+  assert.equal(lines[total - 1], `ERROR syntax_invalid flag=--env line=${total} reason=missing_assignment`);
 });
