@@ -1,9 +1,18 @@
 import { defaultRule, type Rule } from "./config";
+import { diagnostic, safeName, type Diagnostic } from "./report";
+
+export type Duplicate = {
+  name: string;
+  flag: "--env" | "--example";
+  line: number;
+  count: number;
+};
 
 type Issue = {
   name: string;
-  detail: "missing" | "invalid" | "extra";
+  detail: "missing" | "invalid" | "extra" | "duplicate";
   reason?: Rule["reason"];
+  duplicate?: Duplicate;
 };
 
 export function check(
@@ -11,7 +20,8 @@ export function check(
   exampleNames: ReadonlySet<string>,
   rules: ReadonlyMap<string, Rule> | undefined,
   strict: boolean,
-): { errors: Issue[]; warnings: Issue[] } {
+  duplicates: readonly Duplicate[] = [],
+): { errors: Diagnostic[]; warnings: Diagnostic[] } {
   const errors: Issue[] = [];
   const warnings: Issue[] = [];
 
@@ -34,7 +44,12 @@ export function check(
     if (!exampleNames.has(name)) extras.push({ name, detail: "extra" });
   }
 
-  return { errors, warnings };
+  // Duplicates are always warnings: --strict only raises extra variables.
+  for (const duplicate of duplicates) {
+    warnings.push({ name: duplicate.name, detail: "duplicate", duplicate });
+  }
+
+  return { errors: toDiagnostics("error", errors), warnings: toDiagnostics("warning", warnings) };
 }
 
 function compareNames(a: Issue, b: Issue): number {
@@ -43,10 +58,14 @@ function compareNames(a: Issue, b: Issue): number {
   return 0;
 }
 
-export function formatIssues(level: "ERROR" | "WARN", issues: Issue[]): string[] {
-  return issues.sort(compareNames).map(({ name, detail, reason }) => {
-    const safeName = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : "<invalid-name>";
-    const suffix = reason === undefined ? "" : ` reason=${reason}`;
-    return `${level} ${detail} ${safeName}${suffix}`;
-  });
+function toDiagnostics(level: Diagnostic["level"], issues: Issue[]): Diagnostic[] {
+  return issues.sort(compareNames).map(({ name, detail, reason, duplicate }) => diagnostic(detail, {
+    name: safeName(name),
+    reason: reason ?? null,
+    ...(duplicate === undefined ? {} : {
+      flag: duplicate.flag,
+      line: duplicate.line,
+      count: duplicate.count,
+    }),
+  }, level));
 }

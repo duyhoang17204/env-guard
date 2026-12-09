@@ -1,6 +1,6 @@
 {
   "name": "@dev-tools/env-guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Check dotenv files against an example and optional validation rules.",
   "license": "UNLICENSED",
   "type": "commonjs",
