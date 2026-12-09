@@ -1,0 +1,29 @@
+{
+  "name": "@dev-tools/env-guard",
+  "version": "0.1.0",
+  "description": "Check dotenv files against an example and optional validation rules.",
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "bin": {
+    "env-guard": "dist/cli.js"
+  },
+  "files": [
+    "dist/"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\"",
+    "test": "npm run build && node --test test/cli.test.cjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "~5.9.3"
+  }
+}

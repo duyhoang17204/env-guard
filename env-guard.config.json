@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "vars": {
+    "PORT": { "type": "number" },
+    "FEATURE_ENABLED": { "type": "boolean", "required": false },
+    "API_URL": { "type": "url" },
+    "NODE_ENV": { "type": "enum", "values": ["development", "staging", "production"] },
+    "APP_NAME": { "type": "string" },
+    "DB_PASSWORD": { "type": "string" }
+  }
+}
